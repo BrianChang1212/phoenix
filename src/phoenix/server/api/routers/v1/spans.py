@@ -1,6 +1,7 @@
 import json
 from asyncio import get_running_loop
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from enum import Enum
 from secrets import token_urlsafe
@@ -12,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from sqlalchemy import exists, select, tuple_, update
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.status import HTTP_404_NOT_FOUND
 from strawberry.relay import GlobalID
 
@@ -39,7 +40,7 @@ from phoenix.server.authorization import (
 )
 from phoenix.server.bearer_auth import PhoenixUser
 from phoenix.server.dml_event import SpanAnnotationInsertEvent, SpanDeleteEvent
-from phoenix.trace.attributes import flatten, unflatten
+from phoenix.trace.attributes import flatten, get_attribute_value, unflatten
 from phoenix.trace.dsl import SpanQuery as SpanQuery_
 from phoenix.trace.schemas import (
     Span as SpanForInsertion,
@@ -1422,6 +1423,7 @@ class CreateSpansResponseBody(V1RoutesBaseModel):
     "/projects/{project_identifier}/spans",
     dependencies=[Depends(is_not_locked), Depends(is_not_at_capacity)],
     operation_id="createSpans",
+    response_model=CreateSpansResponseBody,
     summary="Create spans",
     description=(
         "Submit spans to be inserted into a project. If any spans are invalid or "
@@ -1441,7 +1443,7 @@ async def create_spans(
             "it cannot contain slash (/), question mark (?), or pound sign (#) characters."
         )
     ),
-) -> CreateSpansResponseBody:
+) -> Union[CreateSpansResponseBody, Response]:
     def convert_api_span_for_insertion(api_span: Span) -> SpanForInsertion:
         """
         Convert from API Span to phoenix.trace.schemas.Span
@@ -1558,9 +1560,25 @@ async def create_spans(
             detail=json.dumps(error_detail),
         )
 
-    # All spans are valid, queue them all
-    for span_for_insertion, project_name in spans_to_queue:
-        await request.state.enqueue_span(span_for_insertion, project_name)
+    guard = getattr(request.app.state, "history_deletion_guard", None)
+    async with guard.lock if guard is not None else nullcontext():
+        if guard is not None and any(
+            guard.deleted(project_name, str(get_attribute_value(span.attributes, "session.id")))
+            for span, project_name in spans_to_queue
+        ):
+            return JSONResponse(
+                status_code=410,
+                content={
+                    "detail": {
+                        "error": "Recording history was permanently deleted",
+                        "code": "recording_history_deleted",
+                        "total_received": total_received,
+                        "total_queued": 0,
+                    }
+                },
+            )
+        for span_for_insertion, project_name in spans_to_queue:
+            await request.state.enqueue_span(span_for_insertion, project_name)
 
     return CreateSpansResponseBody(
         total_received=total_received,

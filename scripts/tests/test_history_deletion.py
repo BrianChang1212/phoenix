@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI
+from starlette.exceptions import HTTPException
 from opentelemetry.proto.trace.v1.trace_pb2 import Span as OtlpSpan
 from sqlalchemy import URL, delete, select
 from strawberry.relay import GlobalID
@@ -22,7 +23,8 @@ from phoenix.db.bulk_inserter import BulkInserter
 from phoenix.db.engines import aio_sqlite_engine
 from phoenix.server.api.routers.v1.recordings import router as recording_router
 from phoenix.server.api.routers.v1.sessions import router as session_router
-from phoenix.server.app import _db
+from phoenix.server.api.routers.v1.spans import router as span_router
+from phoenix.server.app import _db, plain_text_http_exception_handler
 from phoenix.server.cost_tracking.span_cost_calculator import SpanCostCalculator
 from phoenix.server.daemons.generative_model_store import GenerativeModelStore
 from phoenix.server.history_deletion import HistoryDeletionGuard
@@ -152,21 +154,75 @@ class HistoryStorageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.guard = HistoryDeletionGuard(self.gate, self.inserter.history_lock)
         self.inserter.history_guard = self.guard
-        self.app = FastAPI()
+        self.app = FastAPI(exception_handlers={HTTPException: plain_text_http_exception_handler})
         self.app.state.db = self.db
+        self.app.state.span_queue_is_full = lambda: False
         self.app.state.recording_gate = self.gate
         self.app.state.history_deletion_guard = self.guard
         self.app.include_router(session_router, prefix="/v1")
         self.app.include_router(recording_router, prefix="/v1")
+        self.app.include_router(span_router, prefix="/v1")
 
         @self.app.middleware("http")
         async def state(request, call_next):
             request.state.event_queue = SimpleQueue()
+            request.state.enqueue_span = self.inserter._enqueue_span
             return await call_next(request)
 
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1"
         )
+
+    def rest_span(self, session_id, identity="b"):
+        return {
+            "name": "REST recording replay",
+            "context": {"trace_id": identity * 32, "span_id": identity * 16},
+            "span_kind": "INTERNAL",
+            "start_time": "2026-12-13T00:00:00+00:00",
+            "end_time": "2026-12-13T00:00:01+00:00",
+            "status_code": "OK",
+            "attributes": {"session.id": session_id},
+        }
+
+    async def test_rest_deleted_history_rejects_entire_batch_before_enqueue(self):
+        deleted_id = str(uuid4())
+        self.gate.mark_history_deleted("task-recordings", deleted_id)
+        response = await self.client.post(
+            "/v1/projects/task-recordings/spans",
+            json={"data": [self.rest_span(str(uuid4())), self.rest_span(deleted_id, "c")]},
+        )
+        self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(response.json()["detail"]["code"], "recording_history_deleted")
+        self.assertEqual(response.json()["detail"]["total_queued"], 0)
+        self.assertEqual(len(self.inserter._spans), 0)
+        self.assertTrue(self.guard.deleted("task-recordings", deleted_id))
+
+    async def test_rest_admission_waits_for_deletion_then_rejects(self):
+        deleted_id = str(uuid4())
+        async with self.guard.deleting():
+            request = asyncio.create_task(self.client.post(
+                "/v1/projects/task-recordings/spans",
+                json={"data": [self.rest_span(deleted_id)]},
+            ))
+            await asyncio.sleep(0.05)
+            self.assertFalse(request.done(), "admission must serialize with deletion")
+            self.guard.mark("task-recordings", deleted_id)
+        response = await request
+        self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(len(self.inserter._spans), 0)
+
+    async def test_rest_live_history_still_queues_and_persists(self):
+        session_id = str(uuid4())
+        response = await self.client.post(
+            "/v1/projects/task-recordings/spans", json={"data": [self.rest_span(session_id)]},
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(response.json()["total_queued"], 1)
+        await self.inserter._insert_spans(1)
+        async with self.db.read() as session:
+            self.assertIsNotNone(await session.scalar(
+                select(models.ProjectSession.id).where(models.ProjectSession.session_id == session_id)
+            ))
 
     async def test_reused_row_id_never_deletes_a_new_session(self):
         old = str(uuid4())
