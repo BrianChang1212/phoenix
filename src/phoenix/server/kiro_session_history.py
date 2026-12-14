@@ -19,7 +19,7 @@ from uuid import NAMESPACE_URL, uuid5
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 PROJECT = "kiro-session-history"
-IMPORT_SCHEMA_VERSION = 5
+IMPORT_SCHEMA_VERSION = 6
 MAX_BYTES = 32 * 1024 * 1024
 MAX_ROWS = 50_000
 MAX_ROW_BYTES = 1024 * 1024
@@ -59,7 +59,7 @@ class SessionSnapshot:
 @dataclass(frozen=True)
 class SessionImport:
     import_id: str
-    request: ExportTraceServiceRequest
+    requests: tuple[ExportTraceServiceRequest, ...]
     expected_span_keys: frozenset[tuple[str, str]]
     coverage: dict[str, Any]
     gaps: tuple[str, ...]
@@ -298,7 +298,7 @@ def _redact_structure(value: object) -> object:
     return value
 
 
-def _clean_text(value: object, gaps: set[str]) -> str:
+def _clean_text(value: object, gaps: set[str], *, content: bool = False) -> str:
     if not isinstance(value, str):
         value = json.dumps(_redact_structure(value), ensure_ascii=False, sort_keys=True)
     elif value.lstrip().startswith(("{", "[")):
@@ -314,6 +314,8 @@ def _clean_text(value: object, gaps: set[str]) -> str:
     value = re.sub(r"(?i)\b(password|passwd|api[_ -]?key|access[_ -]?token|secret)\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)", r"\1=[redacted]", value)
     value = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16})\b", "[redacted]", value)
     value = re.sub(r"(https?://)[^\s/@]+:[^\s/@]+@", r"\1[redacted]@", value)
+    if content:
+        return value
     raw = value.encode("utf-8")
     if len(raw) > MAX_TEXT_BYTES:
         gaps.add("content_truncated")
@@ -399,13 +401,64 @@ def _sub_agent_attributes(sub_id: str, entry: dict[str, Any], gaps: set[str]) ->
         ("output.value", "response", complete_record["payload"] if complete_record else {}),
     ):
         if field in source_payload:
-            attributes[key] = _clean_text(source_payload[field], gaps)
+            attributes[key] = _clean_text(source_payload[field], gaps, content=key in ("input.value", "output.value"))
     attributes["kiro.action_summary"] = _clean_text("Sub-agent: " + str(info.get("subAgentName", "unknown")), gaps)
     return attributes, result
 
 
+def _batch_requests(request: ExportTraceServiceRequest) -> tuple[ExportTraceServiceRequest, ...]:
+    """Bound actual protobuf batches while keeping logical span and parent identities."""
+    template = ExportTraceServiceRequest()
+    template.CopyFrom(request)
+    template.resource_spans[0].scope_spans[0].ClearField("spans")
+
+    def empty_batch() -> ExportTraceServiceRequest:
+        result = ExportTraceServiceRequest()
+        result.CopyFrom(template)
+        return result
+
+    batches = []
+    batch = empty_batch()
+    group = batch.resource_spans[0].scope_spans[0]
+    # Avoid quadratic ByteSize scans on small spans. This upper estimate includes
+    # protobuf field/length framing; boundary decisions still measure real bytes.
+    bound = batch.ByteSize() + 32
+    for span in request.resource_spans[0].scope_spans[0].spans:
+        added = span.ByteSize() + 10
+        group.spans.add().CopyFrom(span)
+        if bound + added <= MAX_REQUEST_BYTES:
+            bound += added
+            continue
+        actual = batch.ByteSize()
+        if actual <= MAX_REQUEST_BYTES:
+            bound = actual + 32
+            continue
+        del group.spans[-1]
+        if not group.spans:
+            raise ValueError("Kiro Session span exceeds its request limit")
+        batches.append(batch)
+        batch = empty_batch()
+        group = batch.resource_spans[0].scope_spans[0]
+        group.spans.add().CopyFrom(span)
+        actual = batch.ByteSize()
+        if actual > MAX_REQUEST_BYTES:
+            raise ValueError("Kiro Session span exceeds its request limit")
+        bound = actual + 32
+    if group.spans:
+        batches.append(batch)
+    return tuple(batches)
+
+
+def snapshot_import_ids(session_id: str, source_sha256: str) -> tuple[str, ...]:
+    """Namespaced identities for the same immutable source snapshot, current first."""
+    return tuple(
+        str(uuid5(NAMESPACE_URL, f"kiro-session-history:v{version}:" + session_id + ":" + source_sha256))
+        for version in range(IMPORT_SCHEMA_VERSION, 4, -1)
+    )
+
+
 def build_import(snapshot: SessionSnapshot) -> SessionImport:
-    import_id = str(uuid5(NAMESPACE_URL, f"kiro-session-history:v{IMPORT_SCHEMA_VERSION}:" + snapshot.session_id + ":" + snapshot.sha256))
+    import_id = snapshot_import_ids(snapshot.session_id, snapshot.sha256)[0]
     trace_id = uuid5(NAMESPACE_URL, import_id + ":trace").bytes
     request = ExportTraceServiceRequest()
     resource = request.resource_spans.add()
@@ -579,9 +632,9 @@ def build_import(snapshot: SessionSnapshot) -> SessionImport:
             attributes["openinference.span.kind"] = "TOOL"
             attributes["sessionlog.tool_call_id"] = step["tool_id"]
             if call:
-                attributes["input.value"] = _clean_text(call.get("args", {}), gaps)
+                attributes["input.value"] = _clean_text(call.get("args", {}), gaps, content=True)
             if result:
-                attributes["output.value"] = _clean_text(result.get("content", ""), gaps)
+                attributes["output.value"] = _clean_text(result.get("content", ""), gaps, content=True)
                 status = "success" if result.get("success") is True else "error" if result.get("success") is False else "unknown"
                 attributes["sessionlog.result_semantics"] = "native tool result; not business outcome"
                 if (call or {}).get("toolName") in ("execute_pwsh", "execute_bash"):
@@ -606,13 +659,13 @@ def build_import(snapshot: SessionSnapshot) -> SessionImport:
             attributes["kiro.result"] = status
         elif kind in ("user", "assistant"):
             title = "使用者訊息" if kind == "user" else "助理回覆"
-            attributes["input.value" if kind == "user" else "output.value"] = _clean_text(payload.get("content", ""), gaps)
+            attributes["input.value" if kind == "user" else "output.value"] = _clean_text(payload.get("content", ""), gaps, content=True)
         elif kind == "ContextualHookInvoked":
             title = "Hook: " + str(payload.get("name", "unknown"))
             attributes["sessionlog.source_status"] = str(payload.get("status", "unknown"))
         elif kind == "pending_interaction":
             title = "等待權限／互動：" + str(payload.get("interactionType", "unknown"))
-            attributes["input.value"] = _clean_text(payload.get("question", ""), gaps)
+            attributes["input.value"] = _clean_text(payload.get("question", ""), gaps, content=True)
         elif kind == "interaction_resolved":
             title = "權限／互動結果：" + str(payload.get("outcome", "unknown"))
         elif kind == "usage_summary":
@@ -630,7 +683,7 @@ def build_import(snapshot: SessionSnapshot) -> SessionImport:
             key = "substep:" + json.dumps([step["run"], [r["id"] for r in step["records"]]], separators=(",", ":"))
         add_span(key, attributes["kiro.action_summary"], record["source_ns"], record["source_ns"], attributes, parent, status)
 
-    if len(scope.spans) > MAX_SPANS or request.ByteSize() > MAX_REQUEST_BYTES:
+    if len(scope.spans) > MAX_SPANS:
         raise ValueError("Kiro Session import exceeds its span or request limit")
     coverage = {
         "import_schema_version": IMPORT_SCHEMA_VERSION,
@@ -648,4 +701,4 @@ def build_import(snapshot: SessionSnapshot) -> SessionImport:
     expected = frozenset((s.trace_id.hex(), s.span_id.hex()) for s in scope.spans)
     if len(expected) != len(scope.spans):
         raise ValueError("Kiro Session import contains colliding span identities")
-    return SessionImport(import_id, request, expected, coverage, tuple(sorted(gaps)), snapshot.through_record_id)
+    return SessionImport(import_id, _batch_requests(request), expected, coverage, tuple(sorted(gaps)), snapshot.through_record_id)

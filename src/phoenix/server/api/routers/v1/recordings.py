@@ -131,7 +131,7 @@ async def _import_kiro_session(body: ImportKiroSession, request: Request) -> dic
     """Import an explicitly selected local transcript, separately from live captures."""
     _gate(request)
     from phoenix.server.api.routers.v1.traces import _add_spans
-    from phoenix.server.kiro_session_history import PROJECT, build_import, load_snapshot
+    from phoenix.server.kiro_session_history import PROJECT, build_import, load_snapshot, snapshot_import_ids
     from phoenix.server.recording_readback import settle_recording_spans
 
     try:
@@ -144,12 +144,19 @@ async def _import_kiro_session(body: ImportKiroSession, request: Request) -> dic
     except (OSError, ValueError) as error:
         raise HTTPException(409, "Cannot import this local Kiro Session snapshot") from error
     guard = getattr(request.app.state, "history_deletion_guard", None)
-    if guard and guard.deleted(PROJECT, imported.import_id):
+    if guard and any(
+        guard.deleted(PROJECT, identity)
+        for identity in (imported.import_id, *snapshot_import_ids(body.session_id, snapshot.sha256)[1:])
+    ):
         raise HTTPException(409, "This Kiro Session snapshot was permanently deleted")
     # Only server-generated spans from the validated local source enter this path.
     # The public OTLP route continues to enforce the normal live RecordingGate.
-    await _add_spans(imported.request, request.state, PROJECT, recording_enabled=False)
     gaps = set(imported.gaps)
+    try:
+        for batch in imported.requests:
+            await _add_spans(batch, request.state, PROJECT, recording_enabled=False)
+    except (OSError, RuntimeError, TimeoutError):
+        gaps.add("storage_enqueue_failed")
     try:
         readback = await settle_recording_spans(
             request.app.state.db,

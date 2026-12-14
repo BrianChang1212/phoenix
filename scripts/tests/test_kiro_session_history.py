@@ -29,6 +29,10 @@ def attrs(span):
     return {item.key: item.value.string_value for item in span.attributes}
 
 
+def serialized(result):
+    return b"".join(request.SerializeToString() for request in result.requests)
+
+
 class SessionHistoryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -49,7 +53,7 @@ class SessionHistoryTests(unittest.TestCase):
         return history.build_import(history.load_snapshot(SESSION, sessions_root=self.root))
 
     def spans(self, result):
-        return [s for r in result.request.resource_spans for g in r.scope_spans for s in g.spans]
+        return [s for request in result.requests for r in request.resource_spans for g in r.scope_spans for s in g.spans]
 
     def fixture(self):
         return [
@@ -70,7 +74,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(tools[0].start_time_unix_nano, tools[0].end_time_unix_nano)
         self.assertEqual(json.loads(attrs(tools[0])["sessionlog.source_record_ids"]), ["call", "result"])
         self.assertEqual(attrs(tools[0])["kiro.result"], "success")
-        self.assertNotIn(b"PRIVATE_REASONING", result.request.SerializeToString())
+        self.assertNotIn(b"PRIVATE_REASONING", b''.join(request.SerializeToString() for request in result.requests))
         self.assertEqual(result.coverage["excluded_by_type"]["assistant.Reasoning"], 1)
         self.assertEqual(result.coverage["visible_steps"], 5)
 
@@ -79,7 +83,7 @@ class SessionHistoryTests(unittest.TestCase):
         first, second = self.build(), self.build()
         self.assertEqual(first.import_id, second.import_id)
         self.assertEqual(first.expected_span_keys, second.expected_span_keys)
-        self.assertEqual(first.request.SerializeToString(), second.request.SerializeToString())
+        self.assertEqual(serialized(first), serialized(second))
         self.write(self.fixture() + [row("next", "user", 6, content="Next")])
         self.assertNotEqual(first.import_id, self.build().import_id)
 
@@ -95,7 +99,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertIn("pending_interaction", kinds)
         self.assertIn("interaction_resolved", kinds)
         self.assertIn("ContextualHookInvoked", kinds)
-        self.assertNotIn(b"DO_NOT_COPY_HOOK", result.request.SerializeToString())
+        self.assertNotIn(b"DO_NOT_COPY_HOOK", b''.join(request.SerializeToString() for request in result.requests))
 
     def test_open_turn_and_orphan_result_are_not_reported_complete(self):
         self.write([row("start", "turn_start", turnId="open", boundarySource="observed"), row("result", "tool_result", 1, toolCallId="missing", success=True, content="done")])
@@ -140,20 +144,21 @@ class SessionHistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build()
 
-    def test_sensitive_text_is_redacted_and_truncation_is_reported(self):
+    def test_sensitive_text_is_redacted_without_truncating_visible_content(self):
         self.write([row("u", "user", content="Authorization: Bearer TOP_SECRET\npassword=hunter2\n" + "x" * 20000)])
         result = self.build()
-        raw = result.request.SerializeToString()
+        raw = b''.join(request.SerializeToString() for request in result.requests)
         self.assertNotIn(b"TOP_SECRET", raw)
         self.assertNotIn(b"hunter2", raw)
-        self.assertIn("content_truncated", result.gaps)
+        self.assertNotIn("content_truncated", result.gaps)
+        self.assertTrue(next(attrs(s)['input.value'] for s in self.spans(result) if attrs(s).get('sessionlog.kind') == 'user').endswith('x' * 20000))
 
     def test_structured_tool_arguments_do_not_leak_credentials(self):
         self.write([
             row("call", "tool_call", toolCallId="one", toolName="fixture", args={"password": "HIDDEN_PASSWORD", "headers": {"Authorization": "Bearer HIDDEN_AUTH"}, "nested": {"api_key": "HIDDEN_API_KEY"}}),
             row("result", "tool_result", 1, toolCallId="one", content="done", success=True),
         ])
-        raw = self.build().request.SerializeToString()
+        raw = serialized(self.build())
         for secret in [b"HIDDEN_PASSWORD", b"HIDDEN_AUTH", b"HIDDEN_API_KEY"]:
             self.assertNotIn(secret, raw)
 
@@ -200,7 +205,9 @@ class SessionHistoryTests(unittest.TestCase):
         result = history.build_import(snapshot)
         old_id = str(uuid5(NAMESPACE_URL, "kiro-session-history:" + SESSION + ":" + snapshot.sha256))
         self.assertNotEqual(result.import_id, old_id)
-        self.assertEqual(result.coverage["import_schema_version"], 5)
+        self.assertEqual(result.coverage["import_schema_version"], 6)
+        v5_id = str(uuid5(NAMESPACE_URL, "kiro-session-history:v5:" + SESSION + ":" + snapshot.sha256))
+        self.assertNotEqual(result.import_id, v5_id)
         self.assertEqual(result.import_id, self.build().import_id)
 
     def test_completed_turn_prefix_is_stable_when_later_turn_is_appended(self):
@@ -219,8 +226,8 @@ class SessionHistoryTests(unittest.TestCase):
         first_import, second_import = history.build_import(first), history.build_import(second)
         self.assertEqual(first_import.import_id, second_import.import_id)
         self.assertEqual(first_import.expected_span_keys, second_import.expected_span_keys)
-        self.assertNotIn(b"LATER_TURN_SECRET", second_import.request.SerializeToString())
-        self.assertNotIn(b"LATER_REPLY_SECRET", second_import.request.SerializeToString())
+        self.assertNotIn(b"LATER_TURN_SECRET", serialized(second_import))
+        self.assertNotIn(b"LATER_REPLY_SECRET", serialized(second_import))
 
     def test_requested_turn_requires_an_observed_completion_boundary(self):
         self.write(self.fixture()[:-1])
@@ -317,7 +324,7 @@ class SessionHistoryTests(unittest.TestCase):
         (tool,) = [s for s in children if attrs(s)["sessionlog.kind"] == "tool"]
         self.assertEqual(attrs(tool)["kiro.result"], "success")
         self.assertEqual(json.loads(attrs(tool)["sessionlog.source_record_ids"]), ["s-call", "s-result"])
-        raw = result.request.SerializeToString()
+        raw = b''.join(request.SerializeToString() for request in result.requests)
         self.assertNotIn(b"SUB_PRIVATE_REASONING", raw)
         self.assertNotIn(b"SUB_STEERING", raw)
         self.assertEqual(result.coverage["excluded_by_type"]["steering_inclusion"], 1)
@@ -384,7 +391,7 @@ class SessionHistoryTests(unittest.TestCase):
                 self.write(rows)
                 result = self.build()
                 self.assertIn("sub_execution_missing", result.gaps)
-                self.assertNotIn(b"ESCAPED_CONTENT", result.request.SerializeToString())
+                self.assertNotIn(b"ESCAPED_CONTENT", b''.join(request.SerializeToString() for request in result.requests))
 
     def test_symlinked_sub_execution_file_is_refused(self):
         self.write(self.sub_fixture())
@@ -429,7 +436,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.write_sub([row("l-say", "assistant", 10, operationType="Say", content="LATER_SUB_CONTENT", subExecutionId=later)], sub=later)
         cut = history.load_snapshot(SESSION, sessions_root=self.root, through_turn_id="turn-1")
         result = history.build_import(cut)
-        raw = result.request.SerializeToString()
+        raw = b''.join(request.SerializeToString() for request in result.requests)
         self.assertEqual(len(self.kinds(result, "sub_agent")), 1)
         for text in [b"LATER_PROMPT", b"LATER_RESPONSE", b"LATER_SUB_CONTENT"]:
             self.assertNotIn(text, raw)
@@ -456,7 +463,7 @@ class SessionHistoryTests(unittest.TestCase):
         first, second = self.build(), self.build()
         self.assertEqual(first.import_id, second.import_id)
         self.assertEqual(first.expected_span_keys, second.expected_span_keys)
-        self.assertEqual(first.request.SerializeToString(), second.request.SerializeToString())
+        self.assertEqual(serialized(first), serialized(second))
 
     def test_sub_execution_files_count_toward_the_row_and_byte_limits(self):
         self.write(self.sub_fixture())
@@ -601,12 +608,12 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(first.row_count, second.row_count)
         first_import, second_import = history.build_import(first), history.build_import(second)
         self.assertEqual(first_import.import_id, second_import.import_id)
-        self.assertEqual(first_import.request.SerializeToString(), second_import.request.SerializeToString())
-        self.assertNotIn(b"LATE_SUB_ROW", second_import.request.SerializeToString())
+        self.assertEqual(serialized(first_import), serialized(second_import))
+        self.assertNotIn(b"LATE_SUB_ROW", serialized(second_import))
         self.assertEqual(second_import.gaps, ())
         # Without a boundary the same rows are imported and change the identity.
         full = self.build()
-        self.assertIn(b"LATE_SUB_ROW", full.request.SerializeToString())
+        self.assertIn(b"LATE_SUB_ROW", serialized(full))
         self.assertNotEqual(full.import_id, second_import.import_id)
 
     def test_unfinished_row_appended_after_the_boundary_does_not_change_the_import(self):
@@ -676,7 +683,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(attrs(agent)["kiro.sub_agent.name"], "reviewer")
         self.assertEqual(json.loads(attrs(agent)["sessionlog.source_record_ids"]), ["sa-start", "sa-done"])
         self.assertIn("unpaired_sub_agent", result.gaps)
-        self.assertNotIn(b"DUP_PROMPT", result.request.SerializeToString())
+        self.assertNotIn(b"DUP_PROMPT", b''.join(request.SerializeToString() for request in result.requests))
 
     def test_nested_sub_agent_records_inside_a_sub_file_stay_an_unknown_gap(self):
         self.write(self.sub_fixture())
@@ -686,7 +693,7 @@ class SessionHistoryTests(unittest.TestCase):
         result = self.build()
         self.assertEqual(len(self.kinds(result, "sub_agent")), 1)
         self.assertIn("unknown_event_type", result.gaps)
-        self.assertNotIn(b"NESTED_PROMPT", result.request.SerializeToString())
+        self.assertNotIn(b"NESTED_PROMPT", b''.join(request.SerializeToString() for request in result.requests))
 
     def test_main_and_sub_rows_with_identical_timestamps_keep_a_stable_order(self):
         rows = self.sub_fixture()
@@ -694,7 +701,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.write(rows)
         self.write_sub(self.sub_rows())
         first, second = self.build(), self.build()
-        self.assertEqual(first.request.SerializeToString(), second.request.SerializeToString())
+        self.assertEqual(serialized(first), serialized(second))
         at_four = sorted(
             (s for s in self.spans(first) if s.start_time_unix_nano == self.ns(4) and attrs(s)["sessionlog.kind"] in ("assistant", "tool")),
             key=lambda s: int(attrs(s)["sessionlog.order"]),
@@ -718,6 +725,82 @@ class SessionHistoryTests(unittest.TestCase):
         if made.returncode != 0:
             self.skipTest("Junctions are unavailable on this host")
         with self.assertRaises(ValueError):
+            self.build()
+
+    def test_visible_unicode_content_is_preserved_beyond_label_and_legacy_limits(self):
+        text = '漢字🙂' * 10000 + 'VISIBLE_TAIL'
+        self.write([
+            row('u', 'user', content=text),
+            row('start', 'turn_start', 1, turnId='long', boundarySource='observed'),
+            row('reason', 'assistant', 2, operationType='Reasoning', content='PRIVATE_LONG_CANARY'),
+            row('call', 'tool_call', 3, turnId='long', toolCallId='one', toolName='fixture', args={'text': text}),
+            row('result', 'tool_result', 4, turnId='long', toolCallId='one', content=text, success=True),
+            row('say', 'assistant', 5, turnId='long', operationType='Say', content=text),
+            row('end', 'turn_end', 6, turnId='long', boundarySource='observed'),
+        ])
+        result = self.build()
+        values = [attrs(span) for span in self.spans(result)]
+        self.assertEqual(next(v['input.value'] for v in values if v.get('sessionlog.kind') == 'user'), text)
+        self.assertEqual(next(v['output.value'] for v in values if v.get('sessionlog.kind') == 'assistant'), text)
+        tool = next(v for v in values if v.get('sessionlog.kind') == 'tool')
+        self.assertEqual(json.loads(tool['input.value']), {'text': text})
+        self.assertEqual(tool['output.value'], text)
+        self.assertNotIn('content_truncated', result.gaps)
+        self.assertNotIn(b'PRIVATE_LONG_CANARY', b''.join(request.SerializeToString() for request in result.requests))
+
+    def test_large_valid_session_is_split_into_bounded_batches_without_changing_parents(self):
+        rows = [row('start', 'turn_start', turnId='batch-turn', boundarySource='observed')]
+        text = 'VISIBLE_' + 'x' * 750000 + '_TAIL'
+        for index in range(12):
+            rows.extend([
+                row('call-' + str(index), 'tool_call', index + 1, turnId='batch-turn', toolCallId=str(index), toolName='fixture', args={'index': index}),
+                row('result-' + str(index), 'tool_result', index + 1, turnId='batch-turn', toolCallId=str(index), content=text, success=True),
+            ])
+        rows.append(row('end', 'turn_end', 15, turnId='batch-turn', boundarySource='observed'))
+        self.write(rows)
+        result = self.build()
+        self.assertGreater(len(result.requests), 1)
+        self.assertTrue(all(request.ByteSize() <= 8 * 1024 * 1024 for request in result.requests))
+        spans = [span for request in result.requests for resource in request.resource_spans for scope in resource.scope_spans for span in scope.spans]
+        keys = {(span.trace_id.hex(), span.span_id.hex()) for span in spans}
+        self.assertEqual(len(spans), 16)
+        self.assertEqual(keys, set(result.expected_span_keys))
+        self.assertEqual(len(keys), len(spans))
+        ids = {span.span_id for span in spans}
+        self.assertTrue(all(not span.parent_span_id or span.parent_span_id in ids for span in spans))
+        tools = [span for span in spans if attrs(span).get('sessionlog.kind') == 'tool']
+        self.assertEqual(len(tools), 12)
+        self.assertTrue(all(attrs(span)['output.value'] == text for span in tools))
+        self.assertEqual(len({span.parent_span_id for span in tools}), 1)
+        self.assertNotIn('content_truncated', result.gaps)
+
+
+    def test_content_redaction_does_not_expand_metadata_or_copy_reasoning(self):
+        prefix = 'x' * 70000
+        self.write([
+            row('u', 'user', content=prefix + '\nAuthorization: Bearer HIDDEN_AT_TAIL\npassword=HIDDEN_PASSWORD'),
+            row('call', 'tool_call', 1, toolCallId='one', toolName='fixture', title='t' * 20000, args={'nested': {'api_key': 'HIDDEN_ARGUMENT', 'visible': prefix}}),
+            row('result', 'tool_result', 2, toolCallId='one', content=prefix + '\n-----BEGIN PRIVATE KEY-----HIDDEN_PRIVATE_KEY-----END PRIVATE KEY-----', success=True),
+        ])
+        result = self.build()
+        encoded = b''.join(request.SerializeToString() for request in result.requests)
+        for secret in (b'HIDDEN_AT_TAIL', b'HIDDEN_PASSWORD', b'HIDDEN_ARGUMENT', b'HIDDEN_PRIVATE_KEY'):
+            self.assertNotIn(secret, encoded)
+        tool = next(attrs(span) for span in self.spans(result) if attrs(span).get('sessionlog.kind') == 'tool')
+        self.assertEqual(json.loads(tool['input.value'])['nested']['visible'], prefix)
+        self.assertTrue(tool['output.value'].startswith(prefix))
+        self.assertLess(len(tool['kiro.action_summary'].encode('utf-8')), 17000)
+
+    def test_single_span_larger_than_batch_limit_fails_without_truncation(self):
+        from unittest.mock import patch
+        self.write([row('u', 'user', content='VISIBLE_' + 'x' * 4096)])
+        with patch.object(history, 'MAX_REQUEST_BYTES', 2048):
+            with self.assertRaisesRegex(ValueError, 'span exceeds'):
+                self.build()
+
+    def test_oversize_source_row_remains_fail_closed(self):
+        self.write([row('u', 'user', content='x' * (1024 * 1024))])
+        with self.assertRaises(history.SourceLimitError):
             self.build()
 
 
